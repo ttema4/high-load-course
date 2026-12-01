@@ -17,6 +17,8 @@ interface PaymentService {
 
  */
 interface PaymentExternalSystemAdapter {
+    val estimatedCapacityRps: Double
+
     fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
 
     fun name(): String

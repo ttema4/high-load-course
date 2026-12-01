@@ -16,6 +16,8 @@ import java.time.Duration
 import java.util.*
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import kotlin.time.DurationUnit
+import kotlin.time.toKotlinDuration
 
 
 // Advice: always treat time as a Duration
@@ -39,11 +41,14 @@ class PaymentExternalSystemAdapterImpl(
     private val requestAverageProcessingTime = properties.averageProcessingTime
     private val rateLimitPerSec = properties.rateLimitPerSec
     private val parallelRequests = properties.parallelRequests
+    override val estimatedCapacityRps = minOf(
+        rateLimitPerSec.toDouble(),
+        parallelRequests / requestAverageProcessingTime.toKotlinDuration().toDouble(DurationUnit.SECONDS)
+    )
     private val processingReserveMillis = maxOf(100L, requestAverageProcessingTime.toMillis() / 2)
-    private val processingTimeOneCall = (1_150L + rateLimitPerSec - 1) / rateLimitPerSec
     private val maxAttempts = 4
     private val attemptTimeoutMillis = 1500L
-    private val rateLimiter = SlidingWindowRateLimiter(rate = 1, window = Duration.ofMillis(processingTimeOneCall))
+    private val rateLimiter = SlidingWindowRateLimiter(rate = rateLimitPerSec.toLong(), window = Duration.ofSeconds(1))
     // Ограничитель количества параллельных запросов к внешнему платежному движку
     private val inFlightRequests = Semaphore(parallelRequests, true)
     private val retriesCounter = meterRegistry.counter("shop.payment.retries", "account", accountName, "service", serviceName)
