@@ -33,7 +33,10 @@ class OrderPayer {
     @Autowired
     private lateinit var paymentService: PaymentService
 
-    private val incomingRateLimiter = FixedWindowRateLimiter(11, 1, TimeUnit.SECONDS)
+    @Autowired
+    private lateinit var paymentAccounts: List<PaymentExternalSystemAdapter>
+
+    private lateinit var incomingRateLimiter: FixedWindowRateLimiter
 
     private val paymentExecutor = ThreadPoolExecutor(
         110,
@@ -49,7 +52,11 @@ class OrderPayer {
     lateinit var meterRegistry: MeterRegistry
 
     @PostConstruct
-    fun initMetrics() = ExecutorServiceMetrics.monitor(meterRegistry, paymentExecutor, "payment-submission-executor")
+    fun initialize() {
+        val rps = paymentAccounts.minOfOrNull { it.estimatedCapacityRps } ?: 0.0
+        incomingRateLimiter = FixedWindowRateLimiter(rps.toInt(), 1, TimeUnit.SECONDS)
+        ExecutorServiceMetrics.monitor(meterRegistry, paymentExecutor, "payment-submission-executor")
+    }
 
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
         meterRegistry.counter("shop_payments_incoming_total").increment()
