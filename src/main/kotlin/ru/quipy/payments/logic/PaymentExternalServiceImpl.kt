@@ -46,7 +46,7 @@ class PaymentExternalSystemAdapterImpl(
         parallelRequests / requestAverageProcessingTime.toKotlinDuration().toDouble(DurationUnit.SECONDS)
     )
     private val processingReserveMillis = maxOf(100L, requestAverageProcessingTime.toMillis() / 2)
-    private val maxAttempts = 4
+    private val maxAttempts = 1
     private val attemptTimeoutMillis = 1500L
     private val rateLimiter = SlidingWindowRateLimiter(rate = rateLimitPerSec.toLong(), window = Duration.ofSeconds(1))
     // Ограничитель количества параллельных запросов к внешнему платежному движку
