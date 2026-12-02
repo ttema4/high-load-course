@@ -11,7 +11,7 @@ import org.springframework.http.HttpStatus
 import org.springframework.stereotype.Service
 import org.springframework.web.server.ResponseStatusException
 import ru.quipy.common.utils.NamedThreadFactory
-import ru.quipy.common.utils.FixedWindowRateLimiter
+import ru.quipy.common.utils.TokenBucketRateLimiter
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import java.util.*
@@ -36,14 +36,19 @@ class OrderPayer {
     @Autowired
     private lateinit var paymentAccounts: List<PaymentExternalSystemAdapter>
 
-    private lateinit var incomingRateLimiter: FixedWindowRateLimiter
+    private lateinit var incomingRateLimiter: TokenBucketRateLimiter
 
     private val paymentExecutor = ThreadPoolExecutor(
         110,
         110,
         0L,
         TimeUnit.MILLISECONDS,
-        LinkedBlockingQueue(100),
+        // Стандартно у нас 100 RPS на вход и все 5000 платежей занимают 50с. Для запаса считаем, что пришло 200
+        // платежей сразу при первом запросе (и они съели весь бюджет TokenBucketRateLimiter) и ещё 4800 за 48 с.
+        // На процессинг закладываем 2с. Итого последний платеж мы можем отправить через 48 + 20 − 2 = 66с от старта.
+        // Нужно ceil(5000 / 66) = 76 RPS на успешное создание платежа. К концу подачи завершены 76 × 46 = 3496 платежей,
+        // ещё 110 в работе. В очереди остаётся 5000 − 3496 − 110 = 1394 платежа.
+        LinkedBlockingQueue(1_394),
         NamedThreadFactory("payment-submission-executor"),
         ThreadPoolExecutor.AbortPolicy()
     )
@@ -54,7 +59,9 @@ class OrderPayer {
     @PostConstruct
     fun initialize() {
         val rps = paymentAccounts.minOfOrNull { it.estimatedCapacityRps } ?: 0.0
-        incomingRateLimiter = FixedWindowRateLimiter(rps.toInt(), 1, TimeUnit.SECONDS)
+        // Пополняем бакет на min(120, 50 / 0,5) = 100 токенов в секунду. Полный бакет даёт запас x2
+        val bucketMaxCapacity = 200
+        incomingRateLimiter = TokenBucketRateLimiter(rps.toInt(), bucketMaxCapacity, 1, TimeUnit.SECONDS)
         ExecutorServiceMetrics.monitor(meterRegistry, paymentExecutor, "payment-submission-executor")
     }
 
