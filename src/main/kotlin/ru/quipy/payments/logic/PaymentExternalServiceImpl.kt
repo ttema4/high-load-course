@@ -4,8 +4,6 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.DistributionSummary
 import io.micrometer.core.instrument.MeterRegistry
-import io.micrometer.core.instrument.Tag
-import io.micrometer.core.instrument.binder.jvm.ExecutorServiceMetrics
 import org.slf4j.LoggerFactory
 import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.common.utils.SlidingWindowRateLimiter
@@ -42,9 +40,10 @@ class PaymentExternalSystemAdapterImpl(
     private val requestAverageProcessingTime = properties.averageProcessingTime
     private val rateLimitPerSec = properties.rateLimitPerSec
     private val parallelRequests = properties.parallelRequests
+    private val outgoingRateLimit = if (accountName == "acc-12") minOf(rateLimitPerSec.toLong(), 1000L) else rateLimitPerSec.toLong()
 
     override val estimatedCapacityRps = minOf(
-        rateLimitPerSec.toDouble(),
+        outgoingRateLimit.toDouble(),
         parallelRequests / requestAverageProcessingTime.toKotlinDuration().toDouble(DurationUnit.SECONDS)
     )
 
@@ -52,13 +51,12 @@ class PaymentExternalSystemAdapterImpl(
     private val maxAttempts = 4
     private val attemptTimeoutMillis = if (accountName == "acc-7") 1500L else maxOf(1500L, requestAverageProcessingTime.toMillis() * 2)
 
-    private val rateLimiter = SlidingWindowRateLimiter(rate = rateLimitPerSec.toLong(), window = Duration.ofSeconds(1))
+    private val rateLimiter = SlidingWindowRateLimiter(rate = outgoingRateLimit, window = Duration.ofSeconds(1))
 
     // Ограничитель количества параллельных запросов к внешнему платежному движку
     private val inFlightRequests = Semaphore(parallelRequests, true)
 
     private val retriesCounter = meterRegistry.counter("shop.payment.retries", "account", accountName, "service", serviceName)
-    private val httpRequestsCounter = meterRegistry.counter("shop.payment.http.requests", "account", accountName, "service", serviceName)
     private val httpLatencySummary = DistributionSummary.builder("shop.payment.http.latency.ms")
         .description("Duration of outgoing payment HTTP requests in milliseconds")
         .tag("account", accountName)
@@ -71,15 +69,6 @@ class PaymentExternalSystemAdapterImpl(
 
     private val timeoutExecutor = ScheduledThreadPoolExecutor(1, NamedThreadFactory("payment-timeout-executor")).apply {
         setRemoveOnCancelPolicy(true)
-    }
-
-    init {
-        val tags = listOf(
-            Tag.of("account", accountName),
-            Tag.of("service", serviceName)
-        )
-        ExecutorServiceMetrics.monitor(meterRegistry, httpExecutor, "payment-http-executor", tags)
-        ExecutorServiceMetrics.monitor(meterRegistry, responseExecutor, "payment-response-executor", tags)
     }
 
     private val client = HttpClient.newBuilder()
@@ -173,7 +162,6 @@ class PaymentExternalSystemAdapterImpl(
             retriesCounter.increment()
 
         val startedAt = System.nanoTime()
-        httpRequestsCounter.increment()
         val future = client.sendAsync(request, HttpResponse.BodyHandlers.ofString())
 
         val timeoutTask = timeoutExecutor.schedule(Runnable {
