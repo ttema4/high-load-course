@@ -43,7 +43,7 @@ class OrderPayer {
         110,
         0L,
         TimeUnit.MILLISECONDS,
-        LinkedBlockingQueue(100),
+        LinkedBlockingQueue(1000),
         NamedThreadFactory("payment-submission-executor"),
         ThreadPoolExecutor.AbortPolicy()
     )
@@ -62,6 +62,7 @@ class OrderPayer {
         meterRegistry.counter("shop_payments_incoming_total").increment()
         val createdAt = System.currentTimeMillis()
         if (!incomingRateLimiter.tick()) {
+            meterRegistry.counter("shop_payments_input_rejected_total", "reason", "rate_limit").increment()
             throw tooManyRequests("Payment rate limit exceeded")
         }
         try {
@@ -77,7 +78,8 @@ class OrderPayer {
 
                 paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
             }
-        } catch(e: RejectedExecutionException) {
+        } catch (e: RejectedExecutionException) {
+            meterRegistry.counter("shop_payments_input_rejected_total", "reason", "queue_full").increment()
             throw tooManyRequests("Payment queue is full")
         }
         return createdAt
