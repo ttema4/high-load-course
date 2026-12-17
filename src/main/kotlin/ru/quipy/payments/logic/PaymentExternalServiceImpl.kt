@@ -10,10 +10,7 @@ import ru.quipy.common.utils.SlidingWindowRateLimiter
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import java.net.URI
-import java.net.http.HttpClient
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
-import java.net.http.HttpTimeoutException
+import java.net.http.*
 import java.time.Duration
 import java.util.*
 import java.util.concurrent.*
@@ -40,22 +37,17 @@ class PaymentExternalSystemAdapterImpl(
     private val requestAverageProcessingTime = properties.averageProcessingTime
     private val rateLimitPerSec = properties.rateLimitPerSec
     private val parallelRequests = properties.parallelRequests
-    private val outgoingRateLimit = if (accountName == "acc-12") minOf(rateLimitPerSec.toLong(), 1000L) else rateLimitPerSec.toLong()
-
     override val estimatedCapacityRps = minOf(
-        outgoingRateLimit.toDouble(),
+        rateLimitPerSec.toDouble(),
         parallelRequests / requestAverageProcessingTime.toKotlinDuration().toDouble(DurationUnit.SECONDS)
     )
 
     private val processingReserveMillis = minOf(500L, maxOf(100L, requestAverageProcessingTime.toMillis() / 2))
     private val maxAttempts = 4
-    private val attemptTimeoutMillis = if (accountName == "acc-7") 1500L else maxOf(1500L, requestAverageProcessingTime.toMillis() * 2)
-
-    private val rateLimiter = SlidingWindowRateLimiter(rate = outgoingRateLimit, window = Duration.ofSeconds(1))
-
+    private val attemptTimeoutMillis = maxOf(1500L, requestAverageProcessingTime.toMillis() * 2)
+    private val rateLimiter = SlidingWindowRateLimiter(rate = maxOf(1L, minOf(rateLimitPerSec.toLong(), 1000L) / 10), window = Duration.ofMillis(100))
     // Ограничитель количества параллельных запросов к внешнему платежному движку
     private val inFlightRequests = Semaphore(parallelRequests, true)
-
     private val retriesCounter = meterRegistry.counter("shop.payment.retries", "account", accountName, "service", serviceName)
     private val httpLatencySummary = DistributionSummary.builder("shop.payment.http.latency.ms")
         .description("Duration of outgoing payment HTTP requests in milliseconds")
@@ -63,18 +55,9 @@ class PaymentExternalSystemAdapterImpl(
         .tag("service", serviceName)
         .publishPercentiles(0.50, 0.85, 0.90, 0.95, 0.99)
         .register(meterRegistry)
-
     private val httpExecutor = Executors.newFixedThreadPool(32, NamedThreadFactory("payment-http-executor"))
     private val responseExecutor = Executors.newFixedThreadPool(32, NamedThreadFactory("payment-response-executor"))
-
-    private val timeoutExecutor = ScheduledThreadPoolExecutor(1, NamedThreadFactory("payment-timeout-executor")).apply {
-        setRemoveOnCancelPolicy(true)
-    }
-
-    private val client = HttpClient.newBuilder()
-        .version(HttpClient.Version.HTTP_2)
-        .executor(httpExecutor)
-        .build()
+    private val client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_2).executor(httpExecutor).build()
 
     override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
         val remainingMillis = deadline - now() - processingReserveMillis
@@ -85,30 +68,18 @@ class PaymentExternalSystemAdapterImpl(
             return
         }
 
-        var handedOff = false
         try {
-            if (!rateLimiter.tickBlocking(deadlineMillis = deadline - processingReserveMillis)) {
-                paymentESService.update(paymentId) {
-                    it.logProcessing(success = false, processedAt = now(), reason = "Deadline unreachable")
-                }
-                return
-            }
-
             performPayment(paymentId, amount, paymentStartedAt, deadline).whenComplete { _, error ->
                 inFlightRequests.release()
                 if (error != null)
                     logger.error("[$accountName] Payment processing failed for payment $paymentId", error)
             }
-
-            handedOff = true
         } catch (e: Exception) {
+            inFlightRequests.release()
             logger.error("[$accountName] Payment submission failed for payment $paymentId", e)
             paymentESService.update(paymentId) {
                 it.logProcessing(success = false, processedAt = now(), reason = e.message)
             }
-        } finally {
-            if (!handedOff)
-                inFlightRequests.release()
         }
     }
 
@@ -124,68 +95,50 @@ class PaymentExternalSystemAdapterImpl(
         logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
 
         val uri = URI.create("http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount")
-
         return performAttempt(uri, paymentId, transactionId, deadline, 1).whenCompleteAsync({ body, error ->
             val result = body ?: ExternalSysResponse(transactionId.toString(), paymentId.toString(), false, error?.message)
-
             paymentESService.update(paymentId) {
                 it.logProcessing(result.result, now(), transactionId, reason = result.message)
             }
-
             logger.info("[$accountName] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${result.result}, message: ${result.message}")
         }, responseExecutor)
     }
 
-    private fun performAttempt(uri: URI, paymentId: UUID, transactionId: UUID, deadline: Long, attempt: Int): CompletableFuture<ExternalSysResponse> {
-        val callTimeoutMillis = deadline - now() - processingReserveMillis
-        if (callTimeoutMillis <= 0) {
-            return CompletableFuture.completedFuture(
-                ExternalSysResponse(transactionId.toString(), paymentId.toString(), false, "Deadline unreachable")
-            )
-        }
+    private fun failed(transactionId: UUID, paymentId: UUID, reason: String?) =
+        CompletableFuture.completedFuture(ExternalSysResponse(transactionId.toString(), paymentId.toString(), false, reason))
 
-        if (attempt > 1 && !rateLimiter.tick()) {
+    private fun performAttempt(uri: URI, paymentId: UUID, transactionId: UUID, deadline: Long, attempt: Int): CompletableFuture<ExternalSysResponse> {
+        if (deadline - now() - processingReserveMillis <= 0)
+            return failed(transactionId, paymentId, "Deadline unreachable")
+        if (attempt == 1) {
+            if (!rateLimiter.tickBlocking(deadlineMillis = deadline - processingReserveMillis))
+                return failed(transactionId, paymentId, "Deadline unreachable")
+        } else if (!rateLimiter.tick()) {
             return CompletableFuture.completedFuture(Unit).thenComposeAsync({
                 performAttempt(uri, paymentId, transactionId, deadline, attempt)
             }, CompletableFuture.delayedExecutor(10, TimeUnit.MILLISECONDS, responseExecutor))
         }
 
-        val timeoutMillis = minOf(callTimeoutMillis, attemptTimeoutMillis)
-
+        val timeoutMillis = minOf(deadline - now() - processingReserveMillis, attemptTimeoutMillis)
+        if (timeoutMillis <= 0)
+            return failed(transactionId, paymentId, "Deadline unreachable")
         val request = HttpRequest.newBuilder(uri)
             .header("X-Request-Deadline", deadline.toString())
             .timeout(Duration.ofMillis(timeoutMillis))
             .POST(HttpRequest.BodyPublishers.noBody())
             .build()
-
         if (attempt > 1)
             retriesCounter.increment()
 
         val startedAt = System.nanoTime()
-        val future = client.sendAsync(request, HttpResponse.BodyHandlers.ofString())
-
-        val timeoutTask = timeoutExecutor.schedule(Runnable {
-            future.cancel(true)
-        }, timeoutMillis, TimeUnit.MILLISECONDS)
-
-        return future.handle { response, error ->
-            timeoutTask.cancel(false)
+        return client.sendAsync(request, HttpResponse.BodyHandlers.ofString()).handle { response, error ->
             httpLatencySummary.record((System.nanoTime() - startedAt) / 1_000_000.0)
-
             if (error != null) {
-                val cause = if (error is CompletionException) error.cause ?: error else error
-
-                val reason = when (cause) {
-                    is HttpTimeoutException, is CancellationException -> "Request timeout."
-                    else -> cause.message
-                }
-
+                val cause = (error as? CompletionException)?.cause ?: error
+                val reason = if (cause is HttpTimeoutException || cause is CancellationException) "Request timeout." else cause.message
                 logger.warn("[$accountName] Payment attempt failed for txId: $transactionId, payment: $paymentId, attempt: $attempt, reason: $reason")
-
                 ExternalSysResponse(transactionId.toString(), paymentId.toString(), false, reason)
             } else {
-                meterRegistry.counter("shop.payment.http.responses", "account", accountName, "service", serviceName, "protocol", response.version().name).increment()
-
                 try {
                     mapper.readValue(response.body(), ExternalSysResponse::class.java)
                 } catch (e: Exception) {

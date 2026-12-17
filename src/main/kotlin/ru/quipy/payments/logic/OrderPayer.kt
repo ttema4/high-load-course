@@ -10,8 +10,8 @@ import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpStatus
 import org.springframework.stereotype.Service
 import org.springframework.web.server.ResponseStatusException
-import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.common.utils.FixedWindowRateLimiter
+import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import java.util.*
@@ -43,7 +43,7 @@ class OrderPayer {
         110,
         0L,
         TimeUnit.MILLISECONDS,
-        LinkedBlockingQueue(1000),
+        LinkedBlockingQueue(1100),
         NamedThreadFactory("payment-submission-executor"),
         ThreadPoolExecutor.AbortPolicy()
     )
@@ -77,7 +77,7 @@ class OrderPayer {
 
                 paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
             }
-        } catch (e: RejectedExecutionException) {
+        } catch(e: RejectedExecutionException) {
             throw tooManyRequests("Payment queue is full")
         }
         return createdAt
