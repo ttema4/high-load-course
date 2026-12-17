@@ -11,7 +11,6 @@ import org.springframework.http.HttpStatus
 import org.springframework.stereotype.Service
 import org.springframework.web.server.ResponseStatusException
 import ru.quipy.common.utils.NamedThreadFactory
-import ru.quipy.common.utils.FixedWindowRateLimiter
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import java.util.*
@@ -33,17 +32,12 @@ class OrderPayer {
     @Autowired
     private lateinit var paymentService: PaymentService
 
-    @Autowired
-    private lateinit var paymentAccounts: List<PaymentExternalSystemAdapter>
-
-    private lateinit var incomingRateLimiter: FixedWindowRateLimiter
-
     private val paymentExecutor = ThreadPoolExecutor(
         110,
         110,
         0L,
         TimeUnit.MILLISECONDS,
-        LinkedBlockingQueue(100),
+        LinkedBlockingQueue(1100),
         NamedThreadFactory("payment-submission-executor"),
         ThreadPoolExecutor.AbortPolicy()
     )
@@ -53,17 +47,12 @@ class OrderPayer {
 
     @PostConstruct
     fun initialize() {
-        val rps = paymentAccounts.minOfOrNull { it.estimatedCapacityRps } ?: 0.0
-        incomingRateLimiter = FixedWindowRateLimiter(rps.toInt(), 1, TimeUnit.SECONDS)
         ExecutorServiceMetrics.monitor(meterRegistry, paymentExecutor, "payment-submission-executor")
     }
 
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
         meterRegistry.counter("shop_payments_incoming_total").increment()
         val createdAt = System.currentTimeMillis()
-        if (!incomingRateLimiter.tick()) {
-            throw tooManyRequests("Payment rate limit exceeded")
-        }
         try {
             paymentExecutor.submit {
                 val createdEvent = paymentESService.create {
