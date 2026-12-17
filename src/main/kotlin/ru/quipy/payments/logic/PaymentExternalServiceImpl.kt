@@ -44,8 +44,8 @@ class PaymentExternalSystemAdapterImpl(
 
     private val processingReserveMillis = minOf(500L, maxOf(100L, requestAverageProcessingTime.toMillis() / 2))
     private val maxAttempts = 4
-    private val attemptTimeoutMillis = maxOf(1500L, requestAverageProcessingTime.toMillis() * 2)
-    private val rateLimiter = SlidingWindowRateLimiter(rate = maxOf(1L, minOf(rateLimitPerSec.toLong(), 1000L) / 10), window = Duration.ofMillis(100))
+    private val attemptTimeoutMillis = 1500L
+    private val rateLimiter = SlidingWindowRateLimiter(rate = rateLimitPerSec.toLong(), window = Duration.ofSeconds(1))
     // Ограничитель количества параллельных запросов к внешнему платежному движку
     private val inFlightRequests = Semaphore(parallelRequests, true)
     private val retriesCounter = meterRegistry.counter("shop.payment.retries", "account", accountName, "service", serviceName)
